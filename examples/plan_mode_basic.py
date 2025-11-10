@@ -17,6 +17,8 @@ from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    CLIConnectionError,
+    ProcessError,
     ResultMessage,
     TextBlock,
 )
@@ -36,11 +38,25 @@ async def basic_plan_mode_example():
         max_turns=10,  # Allow multiple turns for questions
     )
 
-    async with ClaudeSDKClient(options=plan_options) as client:
-        # Get the plan - Claude will analyze and may ask clarifying questions
-        plan_result = await client.get_plan(
-            "Create a Python script that calculates fibonacci numbers"
-        )
+    try:
+        async with ClaudeSDKClient(options=plan_options) as client:
+            # Get the plan - Claude will analyze and may ask clarifying questions
+            plan_result = await client.get_plan(
+                "Create a Python script that calculates fibonacci numbers"
+            )
+
+    except CLIConnectionError as e:
+        print("\n❌ Error: Cannot connect to Claude CLI.")
+        print("Please ensure Claude Code is installed and accessible.")
+        print(f"Details: {e}")
+        return
+    except ProcessError as e:
+        print("\n❌ Error: Planning failed.")
+        print(f"Details: {e}")
+        return
+    except ValueError as e:
+        print(f"\n❌ Error: Invalid input - {e}")
+        return
 
     # Display the plan
     print("\n" + "=" * 60)
@@ -48,6 +64,10 @@ async def basic_plan_mode_example():
     print("=" * 60)
     print(plan_result.plan_text)
     print("=" * 60 + "\n")
+
+    # Security note: In production, consider redacting session IDs from logs
+    # session_id_preview = plan_result.session_id[:12] + "..." if plan_result.session_id else "None"
+    # print(f"Session ID: {session_id_preview} (redacted)")
 
     # Phase 2: Review and Execute
     # In a real application, you would prompt the user for confirmation
@@ -69,23 +89,38 @@ async def basic_plan_mode_example():
         permission_mode="acceptEdits",  # Auto-accept file edits
     )
 
-    async with ClaudeSDKClient(options=execute_options) as client:
-        # Execute the plan by resuming the session
-        async for message in client.execute_plan(plan_result, permission_mode="acceptEdits"):
-            # Display execution progress
-            if isinstance(message, AssistantMessage):
-                for block in message.content:
-                    if isinstance(block, TextBlock):
-                        print(f"Claude: {block.text}")
+    try:
+        async with ClaudeSDKClient(options=execute_options) as client:
+            # Execute the plan by resuming the session
+            async for message in client.execute_plan(
+                plan_result, permission_mode="acceptEdits"
+            ):
+                # Display execution progress
+                if isinstance(message, AssistantMessage):
+                    for block in message.content:
+                        if isinstance(block, TextBlock):
+                            print(f"Claude: {block.text}")
 
-            elif isinstance(message, ResultMessage):
-                print("\n" + "=" * 60)
-                print("EXECUTION COMPLETE")
-                print("=" * 60)
-                if message.total_cost_usd:
-                    print(f"Total cost: ${message.total_cost_usd:.4f}")
-                print(f"Turns: {message.num_turns}")
-                print(f"Duration: {message.duration_ms / 1000:.1f}s")
+                elif isinstance(message, ResultMessage):
+                    print("\n" + "=" * 60)
+                    print("EXECUTION COMPLETE")
+                    print("=" * 60)
+                    if message.total_cost_usd:
+                        print(f"Total cost: ${message.total_cost_usd:.4f}")
+                    print(f"Turns: {message.num_turns}")
+                    print(f"Duration: {message.duration_ms / 1000:.1f}s")
+
+    except CLIConnectionError as e:
+        print("\n❌ Error: Cannot connect to Claude CLI during execution.")
+        print(f"Details: {e}")
+        return
+    except ProcessError as e:
+        print("\n❌ Error: Execution failed.")
+        print(f"Details: {e}")
+        return
+    except ValueError as e:
+        print(f"\n❌ Error: Invalid plan data - {e}")
+        return
 
     print("\n")
 
@@ -178,10 +213,20 @@ async def main():
         # await plan_mode_analysis_only()
 
     except KeyboardInterrupt:
-        print("\n\nExecution interrupted by user.")
+        print("\n\n⚠️  Execution interrupted by user.")
+    except (CLIConnectionError, ProcessError) as e:
+        # Known errors are already handled in individual functions
+        # This catches any that bubble up
+        print(f"\n\n❌ Unexpected error: {type(e).__name__}")
+        print("See error details above.")
     except Exception as e:
-        print(f"\n\nError: {e}")
-        raise
+        # Catch-all for truly unexpected errors
+        print(f"\n\n❌ Unexpected error occurred: {type(e).__name__}")
+        print("This may be a bug. Please report it.")
+        # In production, log full details securely instead of printing
+        import logging
+
+        logging.exception("Unexpected error in plan mode example")
 
 
 if __name__ == "__main__":

@@ -340,6 +340,124 @@ except CLIJSONDecodeError as e:
 
 See [src/claude_agent_sdk/_errors.py](src/claude_agent_sdk/_errors.py) for all error types.
 
+## Security Best Practices
+
+When using the SDK, especially in production environments, follow these security guidelines:
+
+### Session ID Handling
+
+Session IDs from `PlanResult` and `ResultMessage` should be treated as sensitive identifiers:
+
+```python
+# ✅ Good: Redact session IDs in logs
+session_id_preview = plan_result.session_id[:12] + "..." if plan_result.session_id else "None"
+logger.info(f"Plan generated - Session: {session_id_preview}")
+
+# ❌ Bad: Exposing full session IDs
+print(f"Session ID: {plan_result.session_id}")  # Don't log full IDs
+```
+
+### Error Messages
+
+Avoid exposing internal details in user-facing error messages:
+
+```python
+try:
+    plan = await client.get_plan(user_input)
+except CLIConnectionError:
+    # ✅ Good: User-friendly message
+    print("Unable to connect. Please check your setup.")
+except ProcessError as e:
+    # ✅ Good: Log details securely, show generic message to user
+    logger.error(f"Planning failed: {e}", exc_info=True)
+    print("An error occurred during planning. Please try again.")
+except Exception as e:
+    # ✅ Good: Don't expose raw exceptions to users
+    logger.exception("Unexpected error")
+    print("An unexpected error occurred. Support has been notified.")
+```
+
+### Input Validation
+
+Always validate and sanitize user inputs before passing to Claude:
+
+```python
+# ✅ Good: Validate input
+if not prompt or len(prompt) > 10000:
+    raise ValueError("Invalid prompt length")
+
+# ✅ Good: Sanitize if needed
+prompt = prompt.strip()
+
+# Use the SDK's built-in validation
+try:
+    plan = await client.get_plan(prompt)  # Raises ValueError if empty
+except ValueError as e:
+    print(f"Invalid input: {e}")
+```
+
+### Permission Modes
+
+Choose appropriate permission modes based on trust level:
+
+```python
+# For untrusted/user-generated content
+options = ClaudeAgentOptions(permission_mode="plan")  # Read-only
+
+# For reviewed plans
+options = ClaudeAgentOptions(permission_mode="default")  # Prompts for dangerous ops
+
+# For trusted automation
+options = ClaudeAgentOptions(permission_mode="acceptEdits")  # Auto-accept edits
+
+# Only for fully trusted scenarios
+options = ClaudeAgentOptions(permission_mode="bypassPermissions")  # All tools
+```
+
+### Logging Best Practices
+
+When logging SDK operations, redact sensitive information:
+
+```python
+import logging
+
+# ✅ Good: Structured logging with redaction
+logger.info("Plan generated", extra={
+    "session_id": plan_result.session_id[:12] + "...",
+    "plan_length": len(plan_result.plan_text),
+    "message_count": len(plan_result.messages)
+})
+
+# ❌ Bad: Logging full plan text (may contain sensitive info)
+logger.info(f"Plan: {plan_result.plan_text}")
+```
+
+### Audit Trail
+
+For production systems, maintain an audit trail:
+
+```python
+async def audited_plan_execution(user_id: str, prompt: str):
+    """Execute plan with full audit logging."""
+    audit_log = {
+        "user_id": user_id,
+        "timestamp": datetime.utcnow().isoformat(),
+        "action": "plan_generation",
+        "prompt_hash": hashlib.sha256(prompt.encode()).hexdigest()
+    }
+
+    try:
+        plan = await client.get_plan(prompt)
+        audit_log["status"] = "success"
+        audit_log["session_id"] = plan.session_id
+    except Exception as e:
+        audit_log["status"] = "failed"
+        audit_log["error_type"] = type(e).__name__
+        raise
+    finally:
+        secure_audit_logger.info(json.dumps(audit_log))
+```
+
 ## Available Tools
 
 See the [Claude Code documentation](https://docs.anthropic.com/en/docs/claude-code/settings#tools-available-to-claude) for a complete list of available tools.

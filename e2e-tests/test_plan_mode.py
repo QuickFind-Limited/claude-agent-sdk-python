@@ -6,6 +6,8 @@ from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    CLIConnectionError,
+    PlanResult,
     ResultMessage,
     TextBlock,
     ToolUseBlock,
@@ -24,9 +26,7 @@ async def test_basic_plan_mode():
 
     async with ClaudeSDKClient(options=options) as client:
         # Get a plan for a simple task
-        plan_result = await client.get_plan(
-            "Create a simple Python hello world script"
-        )
+        plan_result = await client.get_plan("Create a simple Python hello world script")
 
         # Verify we got a plan
         assert plan_result.plan_text, "Plan text should not be empty"
@@ -37,8 +37,9 @@ async def test_basic_plan_mode():
         assert "python" in plan_result.plan_text.lower(), "Plan should mention Python"
 
         # Verify we got a ResultMessage
-        assert any(isinstance(msg, ResultMessage) for msg in plan_result.messages), \
+        assert any(isinstance(msg, ResultMessage) for msg in plan_result.messages), (
             "Should receive a ResultMessage"
+        )
 
         print(f"\nPlan generated (length: {len(plan_result.plan_text)} chars)")
         print(f"Session ID: {plan_result.session_id}")
@@ -100,9 +101,7 @@ async def test_plan_mode_observes_questions():
 
     async with ClaudeSDKClient(options=options) as client:
         # Use an ambiguous prompt that might trigger questions
-        await client.query(
-            "Build a web API with authentication and database support"
-        )
+        await client.query("Build a web API with authentication and database support")
 
         questions_found = []
         plan_text = ""
@@ -113,7 +112,10 @@ async def test_plan_mode_observes_questions():
                     if isinstance(block, TextBlock):
                         plan_text += block.text
 
-                    elif isinstance(block, ToolUseBlock) and block.name == "MultipleChoiceQuestion":
+                    elif (
+                        isinstance(block, ToolUseBlock)
+                        and block.name == "MultipleChoiceQuestion"
+                    ):
                         questions_found.append(block)
                         print(f"\nQuestion detected: {block.id}")
 
@@ -193,27 +195,121 @@ async def test_execute_plan_resumes_session():
     plan_options = ClaudeAgentOptions(permission_mode="plan")
 
     async with ClaudeSDKClient(options=plan_options) as client:
-        plan_result = await client.get_plan("What is 2+2? Just respond with the number.")
+        plan_result = await client.get_plan(
+            "What is 2+2? Just respond with only the number."
+        )
 
         planning_session_id = plan_result.session_id
         print(f"\nPlanning session ID: {planning_session_id}")
+        print(f"Plan text preview: {plan_result.plan_text[:100]}...")
 
     # Phase 2: Execute with session resumption
-    exec_options = ClaudeAgentOptions(
-        permission_mode="default",
-        resume=planning_session_id,  # Should resume the planning session
-    )
+    # Note: execute_plan creates a new temporary client internally
+    exec_options = ClaudeAgentOptions(permission_mode="default")
 
     async with ClaudeSDKClient(options=exec_options) as client:
-        # Note: execute_plan handles reconnection internally
-        # This test verifies that the session_id is correctly used
+        # Collect execution response to verify context preservation
+        execution_text = ""
         session_resumed = False
+        got_assistant_response = False
 
         async for message in client.execute_plan(plan_result):
+            if isinstance(message, AssistantMessage):
+                got_assistant_response = True
+                for block in message.content:
+                    if isinstance(block, TextBlock):
+                        execution_text += block.text
+                        print(f"Assistant response: {block.text}")
+
             if isinstance(message, ResultMessage):
-                # Verify we're in a continued session
-                # The session should have context from planning phase
                 session_resumed = True
                 print(f"Execution session ID: {message.session_id}")
 
+        # Verify session was resumed
         assert session_resumed, "Should complete execution with session context"
+
+        # Verify we got an assistant response (not just ResultMessage)
+        assert got_assistant_response, (
+            "Should receive assistant messages during execution"
+        )
+
+        # Verify the response contains the answer, proving context was preserved
+        # Claude should respond with "4" since it planned to answer "2+2"
+        assert "4" in execution_text, (
+            f"Execution should contain answer '4' from planning context. "
+            f"Got: {execution_text}"
+        )
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_get_plan_empty_prompt():
+    """Test that get_plan raises ValueError for empty prompt."""
+    plan_options = ClaudeAgentOptions(permission_mode="plan")
+
+    async with ClaudeSDKClient(options=plan_options) as client:
+        # Test empty string
+        with pytest.raises(ValueError, match="Prompt cannot be empty"):
+            await client.get_plan("")
+
+        # Test whitespace only
+        with pytest.raises(ValueError, match="Prompt cannot be empty"):
+            await client.get_plan("   ")
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_execute_plan_invalid_result():
+    """Test that execute_plan raises ValueError for invalid plan_result."""
+    options = ClaudeAgentOptions(permission_mode="default")
+
+    async with ClaudeSDKClient(options=options) as client:
+        # Test None plan_result
+        with pytest.raises(ValueError, match="plan_result cannot be None"):
+            async for _ in client.execute_plan(None):
+                pass
+
+        # Test plan_result with missing session_id
+        invalid_plan = PlanResult(
+            plan_text="Some plan",
+            session_id="",  # Empty session_id
+            messages=[],
+        )
+
+        with pytest.raises(ValueError, match="missing session_id"):
+            async for _ in client.execute_plan(invalid_plan):
+                pass
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_get_plan_not_connected():
+    """Test that get_plan raises CLIConnectionError when not connected."""
+    plan_options = ClaudeAgentOptions(permission_mode="plan")
+
+    # Create client but don't connect
+    client = ClaudeSDKClient(options=plan_options)
+
+    with pytest.raises(CLIConnectionError, match="Not connected"):
+        await client.get_plan("Create a file")
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_plan_with_multiple_text_blocks():
+    """Test that get_plan correctly aggregates multiple text blocks."""
+    plan_options = ClaudeAgentOptions(permission_mode="plan")
+
+    async with ClaudeSDKClient(options=plan_options) as client:
+        # Use a prompt that might generate multiple text blocks
+        plan_result = await client.get_plan(
+            "Create a Python script with: 1) imports 2) main function 3) tests"
+        )
+
+        # Verify plan was collected (even if in multiple blocks)
+        assert plan_result.plan_text, "Should have non-empty plan text"
+        assert plan_result.session_id, "Should have session ID"
+        assert plan_result.messages, "Should have messages"
+
+        print(f"\nPlan length: {len(plan_result.plan_text)} characters")
+        print(f"Number of messages: {len(plan_result.messages)}")

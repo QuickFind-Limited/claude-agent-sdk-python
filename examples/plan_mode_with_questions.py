@@ -19,6 +19,8 @@ from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    CLIConnectionError,
+    ProcessError,
     ResultMessage,
     TextBlock,
     ToolResultBlock,
@@ -47,84 +49,94 @@ async def plan_with_automatic_questions():
         max_turns=15,  # Allow enough turns for multiple questions
     )
 
-    async with ClaudeSDKClient(options=plan_options) as client:
-        # Use an ambiguous prompt that will likely trigger questions
-        prompt = (
-            "Build a user authentication system with social login support. "
-            "It should be secure and scalable."
-        )
+    try:
+        async with ClaudeSDKClient(options=plan_options) as client:
+            # Use an ambiguous prompt that will likely trigger questions
+            prompt = (
+                "Build a user authentication system with social login support. "
+                "It should be secure and scalable."
+            )
 
-        print(f"Prompt: {prompt}\n")
-        print("-" * 70 + "\n")
+            print(f"Prompt: {prompt}\n")
+            print("-" * 70 + "\n")
 
-        # Send the prompt
-        await client.query(prompt)
+            # Send the prompt
+            await client.query(prompt)
 
-        # Collect messages and track questions
-        questions_asked = []
-        answers_received = []
-        plan_text = ""
+            # Collect messages and track questions
+            questions_asked = []
+            answers_received = []
+            plan_text = ""
 
-        # Receive all messages until plan is complete
-        async for message in client.receive_response():
-            # Track MultipleChoiceQuestion tool uses
-            if isinstance(message, AssistantMessage):
-                for block in message.content:
-                    if isinstance(block, TextBlock):
-                        # Accumulate plan text
-                        plan_text += block.text + "\n"
-                        print(f"Claude: {block.text}")
+            # Receive all messages until plan is complete
+            async for message in client.receive_response():
+                # Track MultipleChoiceQuestion tool uses
+                if isinstance(message, AssistantMessage):
+                    for block in message.content:
+                        if isinstance(block, TextBlock):
+                            # Accumulate plan text
+                            plan_text += block.text + "\n"
+                            print(f"Claude: {block.text}")
 
-                    elif isinstance(block, ToolUseBlock):
-                        if block.name == "MultipleChoiceQuestion":
-                            # Claude is asking a question
-                            questions_asked.append(block)
-                            print("\n[Question Tool Used]")
-                            print(f"  Tool ID: {block.id}")
+                        elif isinstance(block, ToolUseBlock):
+                            if block.name == "MultipleChoiceQuestion":
+                                # Claude is asking a question
+                                questions_asked.append(block)
+                                print("\n[Question Tool Used]")
+                                print(f"  Tool ID: {block.id}")
 
-                            # Extract and display question details
-                            questions = block.input.get("questions", [])
-                            for i, q in enumerate(questions, 1):
-                                print(f"\n  Question {i}:")
-                                print(f"    {q.get('question', 'N/A')}")
-                                print("    Options:")
-                                for opt in q.get("options", []):
-                                    print(f"      - {opt.get('label', 'N/A')}")
-                        else:
-                            # Other tools during planning (rare)
-                            print(f"\n[Tool Used: {block.name}]")
+                                # Extract and display question details
+                                questions = block.input.get("questions", [])
+                                for i, q in enumerate(questions, 1):
+                                    print(f"\n  Question {i}:")
+                                    print(f"    {q.get('question', 'N/A')}")
+                                    print("    Options:")
+                                    for opt in q.get("options", []):
+                                        print(f"      - {opt.get('label', 'N/A')}")
+                            else:
+                                # Other tools during planning (rare)
+                                print(f"\n[Tool Used: {block.name}]")
 
-            # Track answers to questions
-            elif isinstance(message, UserMessage):
-                # UserMessage during planning typically contains tool results
-                for block in message.content:
-                    if isinstance(block, ToolResultBlock):
-                        # This is an answer to a MultipleChoiceQuestion
-                        answers_received.append(block)
-                        print("\n[Answer Received]")
-                        print(f"  For Tool ID: {block.tool_use_id}")
-                        if block.content:
-                            print(f"  Response: {block.content}")
+                # Track answers to questions
+                elif isinstance(message, UserMessage):
+                    # UserMessage during planning typically contains tool results
+                    for block in message.content:
+                        if isinstance(block, ToolResultBlock):
+                            # This is an answer to a MultipleChoiceQuestion
+                            answers_received.append(block)
+                            print("\n[Answer Received]")
+                            print(f"  For Tool ID: {block.tool_use_id}")
+                            if block.content:
+                                print(f"  Response: {block.content}")
 
-            # Final result
-            elif isinstance(message, ResultMessage):
+                # Final result
+                elif isinstance(message, ResultMessage):
+                    print("\n" + "=" * 70)
+                    print("PLANNING COMPLETE")
+                    print("=" * 70)
+                    print(f"\nQuestions asked: {len(questions_asked)}")
+                    print(f"Answers received: {len(answers_received)}")
+
+                    if message.total_cost_usd:
+                        print(f"Cost: ${message.total_cost_usd:.4f}")
+                    print(f"Turns: {message.num_turns}")
+
+            # Display the final plan
+            if plan_text:
                 print("\n" + "=" * 70)
-                print("PLANNING COMPLETE")
+                print("FINAL PLAN:")
                 print("=" * 70)
-                print(f"\nQuestions asked: {len(questions_asked)}")
-                print(f"Answers received: {len(answers_received)}")
+                print(plan_text.strip())
+                print("=" * 70)
 
-                if message.total_cost_usd:
-                    print(f"Cost: ${message.total_cost_usd:.4f}")
-                print(f"Turns: {message.num_turns}")
-
-        # Display the final plan
-        if plan_text:
-            print("\n" + "=" * 70)
-            print("FINAL PLAN:")
-            print("=" * 70)
-            print(plan_text.strip())
-            print("=" * 70)
+    except CLIConnectionError as e:
+        print("\n❌ Error: Cannot connect to Claude CLI.")
+        print(f"Details: {e}")
+        return
+    except ProcessError as e:
+        print("\n❌ Error: Planning failed.")
+        print(f"Details: {e}")
+        return
 
     print("\n")
 
@@ -159,7 +171,7 @@ async def observe_question_flow():
 
             print(f"\n{'=' * 70}")
             print(f"MESSAGE #{message_count} - {msg_type}")
-            print('=' * 70)
+            print("=" * 70)
 
             if isinstance(message, AssistantMessage):
                 print(f"Model: {message.model}")
@@ -170,7 +182,11 @@ async def observe_question_flow():
                     print(f"\n  Block {i}: {block_type}")
 
                     if isinstance(block, TextBlock):
-                        preview = block.text[:100] + "..." if len(block.text) > 100 else block.text
+                        preview = (
+                            block.text[:100] + "..."
+                            if len(block.text) > 100
+                            else block.text
+                        )
                         print(f"    Text: {preview}")
 
                     elif isinstance(block, ToolUseBlock):
@@ -241,17 +257,22 @@ async def plan_with_custom_handling():
                     if isinstance(block, TextBlock):
                         print(f"Claude: {block.text}")
 
-                    elif isinstance(block, ToolUseBlock) and block.name == "MultipleChoiceQuestion":
+                    elif (
+                        isinstance(block, ToolUseBlock)
+                        and block.name == "MultipleChoiceQuestion"
+                    ):
                         # Custom analytics on questions
                         questions = block.input.get("questions", [])
                         question_analytics["total_questions"] += len(questions)
 
                         for q in questions:
-                            question_analytics["questions_by_topic"].append({
-                                "question": q.get("question", ""),
-                                "num_options": len(q.get("options", [])),
-                                "header": q.get("header", ""),
-                            })
+                            question_analytics["questions_by_topic"].append(
+                                {
+                                    "question": q.get("question", ""),
+                                    "num_options": len(q.get("options", [])),
+                                    "header": q.get("header", ""),
+                                }
+                            )
 
                         print("\n[Question detected - logged to analytics]")
 
@@ -270,7 +291,9 @@ async def plan_with_custom_handling():
                 print("QUESTION ANALYTICS:")
                 print("=" * 70)
                 print(f"Total questions asked: {question_analytics['total_questions']}")
-                print(f"Avg options per question: {question_analytics['avg_options_per_question']:.1f}")
+                print(
+                    f"Avg options per question: {question_analytics['avg_options_per_question']:.1f}"
+                )
 
                 if question_analytics["questions_by_topic"]:
                     print("\nQuestions asked:")

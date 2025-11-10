@@ -8,7 +8,17 @@ from typing import Any
 
 from . import Transport
 from ._errors import CLIConnectionError
-from .types import ClaudeAgentOptions, HookEvent, HookMatcher, Message, ResultMessage
+from .types import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    HookEvent,
+    HookMatcher,
+    Message,
+    PermissionMode,
+    PlanResult,
+    ResultMessage,
+    TextBlock,
+)
 
 
 class ClaudeSDKClient:
@@ -275,6 +285,118 @@ class ClaudeSDKClient:
             raise CLIConnectionError("Not connected. Call connect() first.")
         # Return the initialization result that was already obtained during connect
         return getattr(self._query, "_initialization_result", None)
+
+    async def get_plan(self, prompt: str) -> PlanResult:
+        """Get execution plan from Claude without running commands.
+
+        This method sends a prompt to Claude in plan mode and collects the
+        generated plan. Claude will analyze the request, potentially ask
+        clarifying questions via MultipleChoiceQuestion, and present a
+        detailed plan without executing any write operations.
+
+        Args:
+            prompt: The task or feature to plan
+
+        Returns:
+            PlanResult containing:
+                - plan_text: The generated plan as text
+                - session_id: Session ID to resume for execution
+                - messages: All messages from planning phase
+
+        Example:
+            ```python
+            async with ClaudeSDKClient() as client:
+                # Get plan with plan mode enabled
+                plan = await client.get_plan("Build user authentication")
+                print(f"Plan:\\n{plan.plan_text}")
+
+                # User reviews and approves
+                if input("Execute? (y/n): ") == 'y':
+                    async for msg in client.execute_plan(plan):
+                        # Process execution messages
+                        pass
+            ```
+
+        Note:
+            The client must be connected with permission_mode='plan' for this to work properly.
+            Claude may use the MultipleChoiceQuestion tool to ask clarifying questions
+            during planning - these will be handled automatically by the CLI.
+        """
+        if not self._query:
+            raise CLIConnectionError("Not connected. Call connect() first.")
+
+        # Send the prompt
+        await self.query(prompt)
+
+        # Collect all messages until we get ResultMessage
+        messages: list[Message] = []
+        plan_text = ""
+        session_id = ""
+
+        async for message in self.receive_response():
+            messages.append(message)
+
+            # Extract plan text from assistant messages
+            if isinstance(message, AssistantMessage):
+                for block in message.content:
+                    if isinstance(block, TextBlock):
+                        plan_text += block.text + "\\n"
+
+            # Get session ID from result message
+            if isinstance(message, ResultMessage):
+                session_id = message.session_id
+
+        return PlanResult(
+            plan_text=plan_text.strip(),
+            session_id=session_id,
+            messages=messages,
+        )
+
+    async def execute_plan(
+        self, plan_result: PlanResult, permission_mode: PermissionMode = "default"
+    ) -> AsyncIterator[Message]:
+        """Execute a previously generated plan.
+
+        This method resumes the session from get_plan() with a different
+        permission mode to allow Claude to execute the planned operations.
+
+        Args:
+            plan_result: Result from get_plan() containing session to resume
+            permission_mode: Permission mode for execution (default: "default")
+                Options: "default", "acceptEdits", "bypassPermissions"
+
+        Yields:
+            Message: Each message during execution
+
+        Example:
+            ```python
+            async with ClaudeSDKClient() as client:
+                # Phase 1: Get plan
+                plan = await client.get_plan("Implement feature X")
+                print(f"Plan: {plan.plan_text}")
+
+                # Phase 2: Execute
+                if input("Proceed? (y/n): ") == 'y':
+                    async for msg in client.execute_plan(plan):
+                        if isinstance(msg, AssistantMessage):
+                            print(f"Executing: {msg}")
+            ```
+
+        Note:
+            This reconnects the client with the resume session and different
+            permission mode. The original connection is replaced.
+        """
+        # Update options with resume session and different permission mode
+        self.options = replace(
+            self.options, resume=plan_result.session_id, permission_mode=permission_mode
+        )
+
+        await self.disconnect()
+        await self.connect()
+
+        # Stream messages from continued session
+        async for message in self.receive_response():
+            yield message
 
     async def receive_response(self) -> AsyncIterator[Message]:
         """

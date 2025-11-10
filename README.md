@@ -229,6 +229,85 @@ async with ClaudeSDKClient(options=options) as client:
         print(msg)
 ```
 
+### Plan Mode
+
+**Plan mode** is a special permission mode that restricts Claude to read-only operations, allowing you to review what Claude plans to do before any files are modified. This enables a two-phase workflow:
+
+1. **Planning Phase** - Claude analyzes your request and generates a detailed plan (read-only)
+2. **Execution Phase** - After review, Claude executes the approved plan
+
+During planning, Claude may use the **MultipleChoiceQuestion** tool to ask clarifying questions about ambiguous requirements. When running interactively, these appear as Quick Replies in the CLI. The SDK handles question/answer flow automatically through normal message streams.
+
+#### Basic Usage
+
+```python
+from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+
+async with ClaudeSDKClient() as client:
+    # Phase 1: Get plan (read-only mode)
+    plan_options = ClaudeAgentOptions(permission_mode="plan")
+    client.options = plan_options
+
+    plan_result = await client.get_plan(
+        "Create a Python script that calculates fibonacci numbers"
+    )
+
+    # Review the plan
+    print("Plan:")
+    print(plan_result.plan_text)
+
+    # Phase 2: Execute plan (if approved)
+    if input("Execute? (y/n): ") == "y":
+        async for msg in client.execute_plan(plan_result, permission_mode="acceptEdits"):
+            # Process execution messages
+            pass
+```
+
+#### Permission Modes
+
+- `"plan"` - Read-only mode for planning (restricts to safe tools)
+- `"default"` - Prompts for approval on dangerous operations
+- `"acceptEdits"` - Auto-accepts file edits (recommended for execution)
+- `"bypassPermissions"` - Allows all tools without prompts (use with caution)
+
+#### Questions During Planning
+
+Claude may ask clarifying questions using the MultipleChoiceQuestion tool:
+
+```python
+async with ClaudeSDKClient(options=plan_options) as client:
+    await client.query("Build a user authentication system with social login")
+
+    async for message in client.receive_response():
+        if isinstance(message, AssistantMessage):
+            for block in message.content:
+                # Claude asking questions appears as ToolUseBlock
+                if isinstance(block, ToolUseBlock) and block.name == "MultipleChoiceQuestion":
+                    print(f"Question: {block.input}")
+
+        elif isinstance(message, UserMessage):
+            for block in message.content:
+                # Answers appear as ToolResultBlock
+                if isinstance(block, ToolResultBlock):
+                    print(f"Answer: {block.content}")
+```
+
+The CLI handles the interactive question UI automatically. The SDK receives questions and answers as normal tool messages - no special handling needed.
+
+#### Examples
+
+See [examples/plan_mode_basic.py](examples/plan_mode_basic.py) for a complete two-phase workflow example.
+
+See [examples/plan_mode_with_questions.py](examples/plan_mode_with_questions.py) for examples showing how MultipleChoiceQuestion works during planning.
+
+#### Benefits
+
+- **Review before execution** - See what Claude will do before files are modified
+- **Cost estimation** - Understand the scope before committing resources
+- **Clarifying questions** - Claude asks questions to resolve ambiguities
+- **Safe exploration** - Analyze codebases without making changes
+- **Approval workflows** - Integrate human approval into automated processes
+
 
 ## Types
 

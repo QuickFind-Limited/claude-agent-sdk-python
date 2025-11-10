@@ -508,6 +508,21 @@ Message = UserMessage | AssistantMessage | SystemMessage | ResultMessage | Strea
 
 
 @dataclass
+class PlanResult:
+    """Result from get_plan() containing plan details for execution.
+
+    Attributes:
+        plan_text: The generated plan text from Claude
+        session_id: Session ID to resume for execution phase
+        messages: All messages received during planning phase
+    """
+
+    plan_text: str
+    session_id: str
+    messages: list[Message]
+
+
+@dataclass
 class ClaudeAgentOptions:
     """Query options for Claude SDK."""
 

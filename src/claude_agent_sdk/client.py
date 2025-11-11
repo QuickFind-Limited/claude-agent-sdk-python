@@ -7,8 +7,18 @@ from dataclasses import replace
 from typing import Any
 
 from . import Transport
-from ._errors import CLIConnectionError
-from .types import ClaudeAgentOptions, HookEvent, HookMatcher, Message, ResultMessage
+from ._errors import CLIConnectionError, ProcessError
+from .types import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    HookEvent,
+    HookMatcher,
+    Message,
+    PermissionMode,
+    PlanResult,
+    ResultMessage,
+    TextBlock,
+)
 
 
 class ClaudeSDKClient:
@@ -275,6 +285,188 @@ class ClaudeSDKClient:
             raise CLIConnectionError("Not connected. Call connect() first.")
         # Return the initialization result that was already obtained during connect
         return getattr(self._query, "_initialization_result", None)
+
+    async def get_plan(self, prompt: str) -> PlanResult:
+        """Get execution plan from Claude without running commands.
+
+        This method sends a prompt to Claude in plan mode and collects the
+        generated plan. Claude will analyze the request, potentially ask
+        clarifying questions via MultipleChoiceQuestion, and present a
+        detailed plan without executing any write operations.
+
+        Args:
+            prompt: The task or feature to plan
+
+        Returns:
+            PlanResult containing:
+                - plan_text: The generated plan as text
+                - session_id: Session ID to resume for execution
+                - messages: All messages from planning phase
+
+        Raises:
+            CLIConnectionError: If not connected to Claude CLI
+            ProcessError: If planning fails or returns invalid results
+            ValueError: If prompt is empty
+
+        Example:
+            ```python
+            async with ClaudeSDKClient() as client:
+                # Get plan with plan mode enabled
+                try:
+                    plan = await client.get_plan("Build user authentication")
+                    print(f"Plan:\\n{plan.plan_text}")
+
+                    # User reviews and approves
+                    if input("Execute? (y/n): ") == 'y':
+                        async for msg in client.execute_plan(plan):
+                            # Process execution messages
+                            pass
+                except CLIConnectionError as e:
+                    print(f"Connection error: {e}")
+                except ProcessError as e:
+                    print(f"Planning failed: {e}")
+            ```
+
+        Note:
+            The client must be connected with permission_mode='plan' for this to work properly.
+            Claude may use the MultipleChoiceQuestion tool to ask clarifying questions
+            during planning - these will be handled automatically by the CLI.
+        """
+        if not self._query:
+            raise CLIConnectionError("Not connected. Call connect() first.")
+
+        if not prompt or not prompt.strip():
+            raise ValueError("Prompt cannot be empty")
+
+        try:
+            # Send the prompt
+            await self.query(prompt)
+
+            # Collect all messages until we get ResultMessage
+            messages: list[Message] = []
+            plan_text = ""
+            session_id = ""
+
+            async for message in self.receive_response():
+                messages.append(message)
+
+                # Extract plan text from assistant messages
+                if isinstance(message, AssistantMessage):
+                    for block in message.content:
+                        if isinstance(block, TextBlock):
+                            plan_text += block.text + "\\n"
+
+                # Get session ID from result message
+                if isinstance(message, ResultMessage):
+                    session_id = message.session_id
+
+            # Validate we got required data
+            if not session_id:
+                raise ProcessError(
+                    "Planning failed: No session ID received. "
+                    "Ensure the client is configured with permission_mode='plan'."
+                )
+
+            if not messages:
+                raise ProcessError(
+                    "Planning failed: No messages received from Claude. "
+                    "Check connection and prompt validity."
+                )
+
+            return PlanResult(
+                plan_text=plan_text.strip(),
+                session_id=session_id,
+                messages=messages,
+            )
+
+        except (CLIConnectionError, ProcessError, ValueError):
+            # Re-raise known exceptions without wrapping
+            raise
+        except Exception as e:
+            # Wrap unexpected exceptions with context
+            raise ProcessError(f"Unexpected error during planning: {e}") from e
+
+    async def execute_plan(
+        self, plan_result: PlanResult, permission_mode: PermissionMode = "default"
+    ) -> AsyncIterator[Message]:
+        """Execute a previously generated plan.
+
+        This method resumes the session from get_plan() with a different
+        permission mode to allow Claude to execute the planned operations.
+
+        This method creates a new temporary client for execution to avoid
+        mutating the current client's state. The original client remains
+        unchanged and can be reused for other operations.
+
+        Args:
+            plan_result: Result from get_plan() containing session to resume
+            permission_mode: Permission mode for execution (default: "default")
+                Options: "default", "acceptEdits", "bypassPermissions"
+
+        Yields:
+            Message: Each message during execution
+
+        Raises:
+            CLIConnectionError: If unable to connect to Claude CLI
+            ProcessError: If execution fails
+            ValueError: If plan_result is invalid or missing session_id
+
+        Example:
+            ```python
+            async with ClaudeSDKClient() as client:
+                # Phase 1: Get plan
+                try:
+                    plan = await client.get_plan("Implement feature X")
+                    print(f"Plan: {plan.plan_text}")
+
+                    # Phase 2: Execute
+                    if input("Proceed? (y/n): ") == 'y':
+                        async for msg in client.execute_plan(plan):
+                            if isinstance(msg, AssistantMessage):
+                                print(f"Executing: {msg}")
+                except ValueError as e:
+                    print(f"Invalid plan: {e}")
+                except CLIConnectionError as e:
+                    print(f"Connection error: {e}")
+                except ProcessError as e:
+                    print(f"Execution failed: {e}")
+            ```
+
+        Note:
+            Creates a new temporary client for execution. The current client
+            remains connected and unchanged.
+        """
+        # Validate plan_result
+        if not plan_result:
+            raise ValueError("plan_result cannot be None")
+
+        if not plan_result.session_id:
+            raise ValueError(
+                "Invalid plan_result: missing session_id. "
+                "Ensure the plan was generated successfully."
+            )
+
+        try:
+            # Create execution options with resume session and permission mode
+            exec_options = replace(
+                self.options,
+                resume=plan_result.session_id,
+                permission_mode=permission_mode,
+            )
+
+            # Create a new temporary client for execution (stateless approach)
+            # This avoids mutating the current client's state
+            async with ClaudeSDKClient(options=exec_options) as exec_client:
+                # Stream messages from the resumed session
+                async for message in exec_client.receive_response():
+                    yield message
+
+        except (CLIConnectionError, ProcessError, ValueError):
+            # Re-raise known exceptions without wrapping
+            raise
+        except Exception as e:
+            # Wrap unexpected exceptions with context
+            raise ProcessError(f"Unexpected error during plan execution: {e}") from e
 
     async def receive_response(self) -> AsyncIterator[Message]:
         """

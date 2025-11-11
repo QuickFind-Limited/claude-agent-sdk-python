@@ -49,3 +49,6 @@ htmlcov/
 .dmypy.json
 dmypy.json
 .pyre/
+
+# Claude Code
+.claude/settings.local.json
